@@ -39,6 +39,31 @@ const (
 	unsubscribeOnCloseKey = "unsubscribeOnClose"
 )
 
+const (
+	// When a message handler returns an error, the QoS-1 message is left
+	// un-acknowledged. MQTT has no NACK, and the Paho client does not redeliver
+	// in-session, so the message permanently occupies one of the broker's
+	// in-flight slots. A burst of such failures can exhaust the broker's
+	// in-flight window (e.g. mosquitto's default max_inflight_messages of 20)
+	// and silently wedge the subscription. The reconnect worker re-establishes
+	// the session so the broker redelivers the un-acknowledged messages
+	// (cleanSession is false), reclaiming the in-flight window. These constants
+	// debounce and back off reconnects to avoid storms.
+
+	// reconnectMinInterval is the base wait before a reconnect. It also
+	// coalesces a burst of failures (one per message in a failing batch) into a
+	// single reconnect.
+	reconnectMinInterval = 2 * time.Second
+	// reconnectMaxInterval caps the exponential backoff when failures persist.
+	reconnectMaxInterval = 2 * time.Minute
+	// reconnectBackoffReset returns the backoff to its base value once the
+	// connection has been stable for this long since the last reconnect.
+	reconnectBackoffReset = 60 * time.Second
+	// reconnectQuiesceMs is the quiesce period, in milliseconds, granted to the
+	// existing connection when forcing a reconnect.
+	reconnectQuiesceMs = 250
+)
+
 // mqttPubSub type allows sending and receiving data to/from MQTT broker.
 type mqttPubSub struct {
 	conn            mqtt.Client
@@ -62,8 +87,10 @@ type mqttPubSubSubscription struct {
 // NewMQTTPubSub returns a new mqttPubSub instance.
 func NewMQTTPubSub(logger logger.Logger) pubsub.PubSub {
 	return &mqttPubSub{
-		logger:      logger,
-		reconnectCh: make(chan struct{}),
+		logger: logger,
+		// Buffered with capacity 1 so a reconnect request raised from a message
+		// handler is never lost and is coalesced with concurrent requests.
+		reconnectCh: make(chan struct{}, 1),
 		closeCh:     make(chan struct{}),
 	}
 }
@@ -81,6 +108,11 @@ func (m *mqttPubSub) Init(ctx context.Context, metadata pubsub.Metadata) error {
 		return fmt.Errorf("failed to establish connection to broker: %w", err)
 	}
 	m.topics = make(map[string]mqttPubSubSubscription)
+
+	// Start the worker that recovers the broker session after message-handling
+	// failures leave QoS-1 messages un-acknowledged.
+	m.wg.Add(1)
+	go m.handleReconnect()
 
 	m.logger.Debug("mqtt message bus initialization complete")
 
@@ -227,12 +259,127 @@ func (m *mqttPubSub) onMessage(ctx context.Context) func(client mqtt.Client, mqt
 		err := topicHandler(ctx, &msg)
 		if err != nil {
 			m.logger.Errorf("Failed processing MQTT message %s#%d: %v", mqttMsg.Topic(), mqttMsg.MessageID(), err)
+			// The message is intentionally left un-acknowledged. MQTT has no NACK
+			// and Paho does not redeliver in-session, so request a bounded session
+			// reconnect: on reconnect the broker redelivers this (and any other)
+			// un-acknowledged message, which also reclaims the broker's in-flight
+			// window and prevents it from being silently exhausted.
+			m.requestReconnect()
 			return
 		}
 
 		m.logger.Debugf("Done processing MQTT message %s#%d; sending ACK", mqttMsg.Topic(), mqttMsg.MessageID())
 		mqttMsg.Ack()
 	}
+}
+
+// requestReconnect asks the reconnect worker to re-establish the broker session.
+// It never blocks the caller: if a reconnect is already pending, the request is
+// coalesced.
+func (m *mqttPubSub) requestReconnect() {
+	if m.closed.Load() {
+		return
+	}
+	select {
+	case m.reconnectCh <- struct{}{}:
+	default:
+		// A reconnect is already pending; nothing to do.
+	}
+}
+
+// drainReconnectCh removes any pending reconnect requests so that a burst of
+// failures results in a single reconnect.
+func (m *mqttPubSub) drainReconnectCh() {
+	for {
+		select {
+		case <-m.reconnectCh:
+		default:
+			return
+		}
+	}
+}
+
+// handleReconnect runs for the lifetime of the component and performs bounded,
+// debounced session reconnects in response to message-processing failures. See
+// the reconnect* constants for why this is required.
+func (m *mqttPubSub) handleReconnect() {
+	defer m.wg.Done()
+
+	backoff := reconnectMinInterval
+	var lastReconnect time.Time
+
+	for {
+		select {
+		case <-m.closeCh:
+			return
+		case <-m.reconnectCh:
+		}
+
+		// Reset the backoff once the connection has been stable for a while.
+		if !lastReconnect.IsZero() && time.Since(lastReconnect) > reconnectBackoffReset {
+			backoff = reconnectMinInterval
+		}
+
+		// Wait out the backoff window. Requests that arrive while we wait are
+		// coalesced into this single reconnect via drainReconnectCh below.
+		select {
+		case <-time.After(backoff):
+		case <-m.closeCh:
+			return
+		}
+		m.drainReconnectCh()
+
+		if m.closed.Load() {
+			return
+		}
+
+		m.logger.Warn("Reconnecting to MQTT broker to recover un-acknowledged messages after a processing failure")
+		if err := m.reconnect(); err != nil {
+			m.logger.Errorf("Failed to reconnect to MQTT broker: %v", err)
+		}
+
+		lastReconnect = time.Now()
+		backoff *= 2
+		if backoff > reconnectMaxInterval {
+			backoff = reconnectMaxInterval
+		}
+	}
+}
+
+// reconnect tears down the current broker connection and establishes a new one.
+// Because the component uses a persistent session (cleanSession=false), the
+// broker redelivers any un-acknowledged QoS-1 messages on the new connection,
+// reclaiming the in-flight window. The OnConnect handler re-establishes all
+// topic subscriptions.
+func (m *mqttPubSub) reconnect() error {
+	m.subscribingLock.RLock()
+	old := m.conn
+	m.subscribingLock.RUnlock()
+
+	if old != nil {
+		old.Disconnect(reconnectQuiesceMs)
+	}
+
+	// doConnect triggers the OnConnect handler, which acquires subscribingLock;
+	// it must therefore be called without holding the lock.
+	ctx, cancel := context.WithTimeout(context.Background(), defaultWait)
+	defer cancel()
+
+	conn, err := m.doConnect(ctx, m.metadata.ConsumerID)
+	if err != nil {
+		return err
+	}
+
+	m.subscribingLock.Lock()
+	defer m.subscribingLock.Unlock()
+	// If the component was closed while we were connecting, discard the new
+	// connection so it is not leaked.
+	if m.closed.Load() {
+		conn.Disconnect(reconnectQuiesceMs)
+		return nil
+	}
+	m.conn = conn
+	return nil
 }
 
 // Returns the handler for a message sent to a given topic, supporting wildcards and other special syntaxes.
@@ -397,8 +544,6 @@ func (m *mqttPubSub) createClientOptions(uri *url.URL, clientID string) *mqtt.Cl
 // Close the connection. Blocks until all subscriptions are closed.
 func (m *mqttPubSub) Close() error {
 	m.subscribingLock.Lock()
-	defer m.subscribingLock.Unlock()
-
 	m.logger.Debug("Closing component")
 
 	// Clear all topics from the map as a first thing, before stopping all subscriptions (we have the lock anyways)
@@ -407,9 +552,16 @@ func (m *mqttPubSub) Close() error {
 	if m.closed.CompareAndSwap(false, true) {
 		close(m.closeCh)
 	}
+	conn := m.conn
+	// Release the lock before waiting on goroutines: the reconnect worker may
+	// need subscribingLock to finish, so holding it across wg.Wait would
+	// deadlock.
+	m.subscribingLock.Unlock()
 
 	// Disconnect
-	m.conn.Disconnect(100)
+	if conn != nil {
+		conn.Disconnect(100)
+	}
 
 	m.wg.Wait()
 

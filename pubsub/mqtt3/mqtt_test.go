@@ -17,6 +17,7 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand"
@@ -711,4 +712,74 @@ func Test_mqttPubSub_Publish(t *testing.T) {
 			}
 		})
 	}
+}
+
+// ackTrackingMessage is an mqtt.Message that records whether it was acknowledged,
+// used to verify the reconnect-on-error behavior of onMessage.
+type ackTrackingMessage struct {
+	topic string
+	data  []byte
+	acked bool
+}
+
+var _ mqtt.Message = (*ackTrackingMessage)(nil)
+
+func (m *ackTrackingMessage) Duplicate() bool   { return false }
+func (m *ackTrackingMessage) Qos() byte         { return 1 }
+func (m *ackTrackingMessage) Retained() bool    { return false }
+func (m *ackTrackingMessage) Topic() string     { return m.topic }
+func (m *ackTrackingMessage) MessageID() uint16 { return 1 }
+func (m *ackTrackingMessage) Payload() []byte   { return m.data }
+func (m *ackTrackingMessage) Ack()              { m.acked = true }
+
+// Test_mqttPubSub_onMessage_reconnectOnError reproduces PTOPA-21526: when a
+// message handler fails, the QoS-1 message must be left un-acknowledged AND a
+// session reconnect must be requested so the broker redelivers it and the
+// in-flight window is reclaimed. Before the fix, onMessage simply returned on a
+// handler error without requesting a reconnect, permanently leaking an in-flight
+// slot and eventually wedging the subscription.
+func Test_mqttPubSub_onMessage_reconnectOnError(t *testing.T) {
+	const topic = "messaging-infrastruture/upstream"
+
+	newComponent := func(handlerErr error) (*mqttPubSub, *ackTrackingMessage) {
+		m := &mqttPubSub{
+			logger:      logger.NewLogger("mqtt-test"),
+			topics:      map[string]mqttPubSubSubscription{},
+			reconnectCh: make(chan struct{}, 1),
+		}
+		m.topics[topic] = mqttPubSubSubscription{
+			handler: func(_ context.Context, _ *pubsub.NewMessage) error {
+				return handlerErr
+			},
+		}
+		return m, &ackTrackingMessage{topic: topic, data: []byte("diagnostic-result")}
+	}
+
+	t.Run("handler error leaves message un-acked and requests a reconnect", func(t *testing.T) {
+		m, msg := newComponent(errors.New("publish to controller failed"))
+
+		m.onMessage(t.Context())(nil, msg)
+
+		assert.False(t, msg.acked, "message must not be acked when the handler fails")
+		select {
+		case <-m.reconnectCh:
+			// expected: a reconnect was requested to recover the un-acked message.
+		default:
+			t.Fatal("expected a reconnect to be requested after a handler error, but reconnectCh was empty")
+		}
+	})
+
+	t.Run("successful handler acks the message and requests no reconnect", func(t *testing.T) {
+		m, msg := newComponent(nil)
+
+		m.onMessage(t.Context())(nil, msg)
+
+		assert.True(t, msg.acked, "message must be acked when the handler succeeds")
+		select {
+		case <-m.reconnectCh:
+			t.Fatal("did not expect a reconnect to be requested after successful processing")
+		default:
+			// expected: no reconnect requested.
+		}
+	})
 }
